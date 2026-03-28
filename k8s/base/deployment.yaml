@@ -1,0 +1,324 @@
+---
+# Ferovinum API — Kubernetes Deployment with HPA, PDB, NetworkPolicy
+# Demonstrates: rolling updates, Spot resilience, resource management, autoscaling
+
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ferovinum-api
+  namespace: ferovinum
+  labels:
+    app: ferovinum-api
+    team: platform
+    environment: production
+    track: stable
+  annotations:
+    deployment.kubernetes.io/revision: "1"
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: ferovinum-api
+      track: stable
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0  # Zero-downtime rolling update
+  template:
+    metadata:
+      labels:
+        app: ferovinum-api
+        track: stable
+        version: "1.0.0"
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8080"
+        prometheus.io/path: "/metrics"
+    spec:
+      serviceAccountName: ferovinum-api
+      terminationGracePeriodSeconds: 60
+
+      # Spread across AZs for HA + tolerate Spot interruptions
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: DoNotSchedule
+          labelSelector:
+            matchLabels:
+              app: ferovinum-api
+
+      # Anti-affinity: no 2 pods on same node
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: ferovinum-api
+                topologyKey: kubernetes.io/hostname
+
+      # Prefer Spot nodes but fall back to On-Demand
+      nodeSelector:
+        node-type: app
+
+      tolerations:
+        - key: spot-instance
+          operator: Exists
+          effect: NoSchedule
+
+      # Spot interruption: give pods 120s to drain
+      preStopHandler:
+        exec:
+          command: ["/bin/sh", "-c", "sleep 30"]
+
+      containers:
+        - name: api
+          image: REPLACE_WITH_ECR_IMAGE:latest
+          imagePullPolicy: Always
+          ports:
+            - containerPort: 8080
+              name: http
+              protocol: TCP
+
+          env:
+            - name: PORT
+              value: "8080"
+            - name: DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: ferovinum-db-secret
+                  key: url
+            - name: REDIS_URL
+              valueFrom:
+                secretKeyRef:
+                  name: ferovinum-redis-secret
+                  key: url
+            - name: AWS_REGION
+              value: eu-west-2
+            - name: LOG_LEVEL
+              value: info
+            - name: ENVIRONMENT
+              value: production
+
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1000m"
+              memory: "1Gi"
+
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 15
+            failureThreshold: 3
+            timeoutSeconds: 5
+
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 10
+            failureThreshold: 3
+            timeoutSeconds: 3
+
+          startupProbe:
+            httpGet:
+              path: /health/startup
+              port: 8080
+            failureThreshold: 30
+            periodSeconds: 10
+
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+
+          volumeMounts:
+            - name: tmp
+              mountPath: /tmp
+
+      volumes:
+        - name: tmp
+          emptyDir: {}
+
+      securityContext:
+        fsGroup: 1000
+
+---
+# Horizontal Pod Autoscaler
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: ferovinum-api
+  namespace: ferovinum
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: ferovinum-api
+  minReplicas: 3
+  maxReplicas: 20
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 60
+      policies:
+        - type: Pods
+          value: 4
+          periodSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Pods
+          value: 2
+          periodSeconds: 120
+
+---
+# Pod Disruption Budget — ensure minimum 2 pods always available
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: ferovinum-api
+  namespace: ferovinum
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app: ferovinum-api
+      track: stable
+
+---
+# Service
+apiVersion: v1
+kind: Service
+metadata:
+  name: ferovinum-api
+  namespace: ferovinum
+  labels:
+    app: ferovinum-api
+  annotations:
+    service.beta.kubernetes.io/aws-load-balancer-type: "nlb"
+    service.beta.kubernetes.io/aws-load-balancer-scheme: "internal"
+spec:
+  selector:
+    app: ferovinum-api
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+      protocol: TCP
+  type: LoadBalancer
+
+---
+# NetworkPolicy — deny-by-default, allow only required traffic
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: ferovinum-api-netpol
+  namespace: ferovinum
+spec:
+  podSelector:
+    matchLabels:
+      app: ferovinum-api
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    # Allow traffic from ALB ingress controller
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 8080
+    # Allow Prometheus scraping from monitoring namespace
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              name: monitoring
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    # Allow DNS
+    - to:
+        - namespaceSelector: {}
+      ports:
+        - protocol: UDP
+          port: 53
+    # Allow outbound HTTPS (AWS APIs, ECR, Secrets Manager)
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+      ports:
+        - protocol: TCP
+          port: 443
+    # Allow PostgreSQL
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              name: ferovinum
+      ports:
+        - protocol: TCP
+          port: 5432
+    # Allow Redis
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              name: ferovinum
+      ports:
+        - protocol: TCP
+          port: 6379
+
+---
+# KEDA ScaledObject — scale to zero at night, burst on queue depth
+apiVersion: keda.sh/v1alpha1
+kind: ScaledObject
+metadata:
+  name: ferovinum-api-keda
+  namespace: ferovinum
+spec:
+  scaleTargetRef:
+    name: ferovinum-api
+  minReplicaCount: 0   # Scale to zero in off-hours
+  maxReplicaCount: 50  # Burst capacity for peak trading
+  cooldownPeriod: 300
+  triggers:
+    - type: cron
+      metadata:
+        timezone: "Europe/London"
+        start: "0 7 * * 1-5"   # Scale up at 7am weekdays
+        end: "0 21 * * 1-5"    # Scale down at 9pm weekdays
+        desiredReplicas: "3"
+    - type: aws-sqs-queue
+      authenticationRef:
+        name: ferovinum-sqs-auth
+      metadata:
+        queueURL: https://sqs.eu-west-2.amazonaws.com/ACCOUNT_ID/ferovinum-orders
+        queueLength: "100"    # Scale up when 100+ messages in queue
+        awsRegion: eu-west-2

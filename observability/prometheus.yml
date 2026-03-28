@@ -1,0 +1,296 @@
+# Prometheus Configuration — Ferovinum DevOps Platform POC
+# Includes: scrape configs, alert rules, SLO burn-rate alerting
+
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    cluster: ferovinum-prod
+    environment: production
+    region: eu-west-2
+
+# ── Rule Files ─────────────────────────────────────────────────────────────────
+rule_files:
+  - "rules/slo_rules.yml"
+  - "rules/infrastructure_rules.yml"
+  - "rules/database_rules.yml"
+
+# ── Alertmanager ───────────────────────────────────────────────────────────────
+alerting:
+  alertmanagers:
+    - static_configs:
+        - targets:
+            - alertmanager:9093
+
+# ── Scrape Configs ─────────────────────────────────────────────────────────────
+scrape_configs:
+
+  # Kubernetes pods with prometheus.io/scrape: "true" annotation
+  - job_name: kubernetes-pods
+    kubernetes_sd_configs:
+      - role: pod
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_scrape]
+        action: keep
+        regex: "true"
+      - source_labels: [__meta_kubernetes_pod_annotation_prometheus_io_path]
+        action: replace
+        target_label: __metrics_path__
+        regex: (.+)
+      - source_labels: [__address__, __meta_kubernetes_pod_annotation_prometheus_io_port]
+        action: replace
+        regex: ([^:]+)(?::\d+)?;(\d+)
+        replacement: $1:$2
+        target_label: __address__
+      - action: labelmap
+        regex: __meta_kubernetes_pod_label_(.+)
+      - source_labels: [__meta_kubernetes_namespace]
+        action: replace
+        target_label: kubernetes_namespace
+      - source_labels: [__meta_kubernetes_pod_name]
+        action: replace
+        target_label: kubernetes_pod_name
+
+  # Ferovinum API — direct scrape
+  - job_name: ferovinum-api
+    kubernetes_sd_configs:
+      - role: endpoints
+        namespaces:
+          names: [ferovinum]
+    relabel_configs:
+      - source_labels: [__meta_kubernetes_service_label_app]
+        action: keep
+        regex: ferovinum-api
+      - source_labels: [__meta_kubernetes_pod_label_track]
+        action: replace
+        target_label: track
+
+  # Node metrics (kubelet / cAdvisor)
+  - job_name: kubernetes-nodes
+    scheme: https
+    tls_config:
+      ca_file: /var/run/secrets/kubernetes.io/serviceaccount/ca.crt
+    bearer_token_file: /var/run/secrets/kubernetes.io/serviceaccount/token
+    kubernetes_sd_configs:
+      - role: node
+    relabel_configs:
+      - action: labelmap
+        regex: __meta_kubernetes_node_label_(.+)
+
+  # PostgreSQL (postgres_exporter)
+  - job_name: postgresql
+    static_configs:
+      - targets:
+          - postgres-exporter.ferovinum.svc.cluster.local:9187
+    relabel_configs:
+      - target_label: job
+        replacement: postgresql
+
+  # Redis (redis_exporter)
+  - job_name: redis
+    static_configs:
+      - targets:
+          - redis-exporter.ferovinum.svc.cluster.local:9121
+    relabel_configs:
+      - target_label: job
+        replacement: redis
+
+---
+# ── SLO Alert Rules ────────────────────────────────────────────────────────────
+# File: rules/slo_rules.yml
+
+groups:
+  - name: ferovinum.slo.error_rate
+    interval: 30s
+    rules:
+
+      # Fast burn: error rate > 14.4x budget consumed in 1 hour
+      - alert: FerovinaApiErrorRateFastBurn
+        expr: |
+          (
+            sum(rate(http_requests_total{job="ferovinum-api", status=~"5.."}[1h]))
+            / sum(rate(http_requests_total{job="ferovinum-api"}[1h]))
+          ) > (14.4 * 0.001)
+        for: 2m
+        labels:
+          severity: critical
+          team: platform
+          pagerduty: "true"
+        annotations:
+          summary: "Ferovinum API SLO fast burn — high error rate"
+          description: "Error rate {{ $value | humanizePercentage }} is burning through the 99.9% SLO budget at 14.4x rate over the last hour."
+          runbook: "https://wiki.ferovinum.com/runbooks/slo-fast-burn"
+
+      # Slow burn: error rate > 6x budget consumed over 6 hours
+      - alert: FerovinaApiErrorRateSlowBurn
+        expr: |
+          (
+            sum(rate(http_requests_total{job="ferovinum-api", status=~"5.."}[6h]))
+            / sum(rate(http_requests_total{job="ferovinum-api"}[6h]))
+          ) > (6 * 0.001)
+        for: 15m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Ferovinum API SLO slow burn — sustained error rate"
+          description: "Error rate {{ $value | humanizePercentage }} sustained over 6 hours, burning SLO budget at 6x rate."
+
+      # Canary-specific error rate (used by CD pipeline for rollback gate)
+      - alert: CanaryHighErrorRate
+        expr: |
+          (
+            sum(rate(http_requests_total{job="ferovinum-api", track="canary", status=~"5.."}[5m]))
+            / sum(rate(http_requests_total{job="ferovinum-api", track="canary"}[5m]))
+          ) > 0.01
+        for: 2m
+        labels:
+          severity: critical
+          team: platform
+          pagerduty: "true"
+        annotations:
+          summary: "Canary deployment error rate exceeds 1% SLO"
+          description: "Canary error rate {{ $value | humanizePercentage }}. CD pipeline will trigger auto-rollback."
+
+  - name: ferovinum.slo.latency
+    rules:
+      # p99 latency SLO: 500ms
+      - alert: FerovinaApiHighLatency
+        expr: |
+          histogram_quantile(0.99,
+            sum(rate(http_request_duration_seconds_bucket{job="ferovinum-api"}[5m])) by (le)
+          ) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Ferovinum API p99 latency above 500ms"
+          description: "p99 latency is {{ $value | humanizeDuration }}."
+
+---
+# ── Infrastructure Alert Rules ─────────────────────────────────────────────────
+# File: rules/infrastructure_rules.yml
+
+groups:
+  - name: ferovinum.infrastructure
+    rules:
+
+      - alert: PodCrashLooping
+        expr: |
+          kube_pod_container_status_restarts_total{namespace="ferovinum"} > 3
+        for: 5m
+        labels:
+          severity: critical
+          team: platform
+          pagerduty: "true"
+        annotations:
+          summary: "Pod {{ $labels.pod }} is crash looping"
+          description: "Container {{ $labels.container }} in pod {{ $labels.pod }} has restarted {{ $value }} times in 5 minutes."
+
+      - alert: NodeDiskPressure
+        expr: |
+          (node_filesystem_avail_bytes{mountpoint="/"} / node_filesystem_size_bytes{mountpoint="/"}) * 100 < 20
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Node {{ $labels.instance }} disk < 20%"
+          description: "Available disk on {{ $labels.instance }} is {{ $value | humanizePercentage }}."
+
+      - alert: PodNotReady
+        expr: |
+          kube_pod_status_ready{namespace="ferovinum", condition="true"} == 0
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Pod {{ $labels.pod }} not ready for 5m"
+          description: "Pod {{ $labels.pod }} in namespace {{ $labels.namespace }} has been in a non-ready state for more than 5 minutes."
+
+      - alert: HpaMaxedOut
+        expr: |
+          kube_horizontalpodautoscaler_status_current_replicas{namespace="ferovinum"}
+          >= kube_horizontalpodautoscaler_spec_max_replicas{namespace="ferovinum"}
+        for: 15m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "HPA {{ $labels.horizontalpodautoscaler }} at max replicas"
+          description: "HPA has been at maximum replicas for 15 minutes — may need capacity review."
+
+      - alert: SpotInterruptionPending
+        expr: |
+          kube_node_labels{label_lifecycle="spot"} and on(node)
+          kube_node_spec_taint{key="aws-node-termination-handler/spot-itn"}
+        for: 0m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Spot interruption notice for node {{ $labels.node }}"
+          description: "Node {{ $labels.node }} received Spot interruption notice. Workloads draining."
+
+---
+# ── Database Alert Rules ───────────────────────────────────────────────────────
+# File: rules/database_rules.yml
+
+groups:
+  - name: ferovinum.database
+    rules:
+
+      - alert: PostgreSQLReplicationLag
+        expr: pg_replication_lag_seconds > 30
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "PostgreSQL replication lag > 30s"
+          description: "Replication lag is {{ $value | humanizeDuration }} — potential data loss risk."
+
+      - alert: PostgreSQLConnectionsHigh
+        expr: |
+          sum(pg_stat_activity_count) / pg_settings_max_connections * 100 > 80
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "PostgreSQL connections above 80%"
+          description: "{{ $value | humanizePercentage }} of max connections in use."
+
+      - alert: PostgreSQLDeadlocks
+        expr: rate(pg_stat_database_deadlocks[5m]) > 0.1
+        for: 2m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "PostgreSQL deadlocks detected"
+          description: "Deadlock rate: {{ $value }} per second in database {{ $labels.datname }}."
+
+      - alert: RedisMemoryPressure
+        expr: |
+          redis_memory_used_bytes / redis_memory_max_bytes * 100 > 85
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Redis memory usage above 85%"
+          description: "Redis memory at {{ $value | humanizePercentage }} of max. Risk of eviction."
+
+      - alert: RedisCommandLatencyHigh
+        expr: |
+          redis_commands_duration_seconds_total / redis_commands_processed_total > 0.01
+        for: 5m
+        labels:
+          severity: warning
+          team: platform
+        annotations:
+          summary: "Redis command latency > 10ms"
+          description: "Average Redis command latency: {{ $value | humanizeDuration }}."

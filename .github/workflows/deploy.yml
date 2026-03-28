@@ -1,0 +1,251 @@
+name: CD — Canary Deploy with Auto-Rollback
+
+on:
+  workflow_run:
+    workflows: ["CI — Security Gates & Build"]
+    types: [completed]
+    branches: [main]
+
+env:
+  AWS_REGION: eu-west-2
+  EKS_CLUSTER: ferovinum-prod
+  NAMESPACE: ferovinum
+  DEPLOY_NAME: ferovinum-api
+  ECR_REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.eu-west-2.amazonaws.com
+  IMAGE_NAME: ferovinum-api
+  ERROR_RATE_SLO: "0.01"    # 1% error rate threshold for rollback
+  CANARY_WAIT_MINUTES: "5"  # Wait time at 10% canary before full rollout
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  # ────────────────────────────────────────────────────────────────
+  # GATE: Only deploy if CI passed
+  # ────────────────────────────────────────────────────────────────
+  check-ci:
+    name: "Gate — CI must have passed"
+    runs-on: ubuntu-latest
+    if: ${{ github.event.workflow_run.conclusion == 'success' }}
+    steps:
+      - name: CI passed — proceeding to deploy
+        run: echo "CI passed, proceeding with canary deployment"
+
+  # ────────────────────────────────────────────────────────────────
+  # CANARY DEPLOY (10% traffic)
+  # ────────────────────────────────────────────────────────────────
+  canary-deploy:
+    name: "Canary Deploy (10%)"
+    runs-on: ubuntu-latest
+    needs: check-ci
+    environment: production
+    outputs:
+      image-tag: ${{ steps.set-tag.outputs.tag }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Set image tag
+        id: set-tag
+        run: echo "tag=sha-${{ github.event.workflow_run.head_sha }}" >> "$GITHUB_OUTPUT"
+
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --region ${{ env.AWS_REGION }} --name ${{ env.EKS_CLUSTER }}
+
+      - name: Notify Slack — Canary starting
+        uses: slackapi/slack-github-action@v1.26.0
+        with:
+          payload: |
+            {
+              "text": ":rocket: *Canary deploy starting* — `${{ env.DEPLOY_NAME }}` @ `${{ steps.set-tag.outputs.tag }}` (10% traffic)"
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+      - name: Apply canary patch (set image, scale to 10%)
+        run: |
+          IMAGE="${{ env.ECR_REGISTRY }}/${{ env.IMAGE_NAME }}:${{ steps.set-tag.outputs.tag }}"
+
+          # Scale up canary (1 replica = ~10% of typical 10-replica fleet)
+          kubectl set image deployment/${{ env.DEPLOY_NAME }}-canary \
+            api=$IMAGE \
+            -n ${{ env.NAMESPACE }} || \
+          kubectl create deployment ${{ env.DEPLOY_NAME }}-canary \
+            --image=$IMAGE \
+            --replicas=1 \
+            -n ${{ env.NAMESPACE }}
+
+          # Label the canary pod for traffic splitting via service selector
+          kubectl patch deployment ${{ env.DEPLOY_NAME }}-canary \
+            -p '{"spec":{"template":{"metadata":{"labels":{"track":"canary"}}}}}' \
+            -n ${{ env.NAMESPACE }}
+
+          kubectl rollout status deployment/${{ env.DEPLOY_NAME }}-canary \
+            -n ${{ env.NAMESPACE }} --timeout=5m
+
+  # ────────────────────────────────────────────────────────────────
+  # PROMETHEUS ERROR-RATE CHECK
+  # ────────────────────────────────────────────────────────────────
+  canary-prometheus-check:
+    name: "Canary Check — Prometheus Error Rate SLO"
+    runs-on: ubuntu-latest
+    needs: canary-deploy
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --region ${{ env.AWS_REGION }} --name ${{ env.EKS_CLUSTER }}
+
+      - name: Wait for canary traffic (${{ env.CANARY_WAIT_MINUTES }} minutes)
+        run: sleep $((${{ env.CANARY_WAIT_MINUTES }} * 60))
+
+      - name: Query Prometheus error rate
+        id: error-check
+        run: |
+          # Port-forward Prometheus
+          kubectl port-forward svc/prometheus-server 9090:9090 -n monitoring &
+          sleep 5
+
+          # Query error rate for canary pods (last 5 minutes)
+          ERROR_RATE=$(curl -s "http://localhost:9090/api/v1/query" \
+            --data-urlencode 'query=sum(rate(http_requests_total{job="ferovinum-api",track="canary",status=~"5.."}[5m])) / sum(rate(http_requests_total{job="ferovinum-api",track="canary"}[5m]))' \
+            | python3 -c "import sys,json; data=json.load(sys.stdin); v=data['data']['result']; print(v[0]['value'][1] if v else '0')")
+
+          echo "Canary error rate: ${ERROR_RATE}"
+          echo "error_rate=${ERROR_RATE}" >> "$GITHUB_OUTPUT"
+
+          # Compare against SLO threshold
+          EXCEEDS=$(python3 -c "print('true' if float('${ERROR_RATE}') > float('${{ env.ERROR_RATE_SLO }}') else 'false')")
+          echo "exceeds_slo=${EXCEEDS}" >> "$GITHUB_OUTPUT"
+
+          if [ "$EXCEEDS" = "true" ]; then
+            echo "ERROR: Canary error rate ${ERROR_RATE} exceeds SLO ${{ env.ERROR_RATE_SLO }}"
+            exit 1
+          fi
+          echo "Canary check PASSED — error rate ${ERROR_RATE} within SLO"
+
+      - name: Notify Slack — Canary check result
+        if: always()
+        uses: slackapi/slack-github-action@v1.26.0
+        with:
+          payload: |
+            {
+              "text": "${{ steps.error-check.outputs.exceeds_slo == 'true' && ':x: *Canary FAILED* — error rate exceeds SLO, rolling back' || ':white_check_mark: *Canary PASSED* — promoting to 100%' }} (error rate: `${{ steps.error-check.outputs.error_rate }}`)"
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+  # ────────────────────────────────────────────────────────────────
+  # ROLLBACK (if canary check fails)
+  # ────────────────────────────────────────────────────────────────
+  rollback:
+    name: "Auto-Rollback — Canary failed SLO"
+    runs-on: ubuntu-latest
+    needs: canary-prometheus-check
+    if: failure()
+
+    steps:
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --region ${{ env.AWS_REGION }} --name ${{ env.EKS_CLUSTER }}
+
+      - name: Delete canary deployment
+        run: |
+          kubectl delete deployment ${{ env.DEPLOY_NAME }}-canary \
+            -n ${{ env.NAMESPACE }} --ignore-not-found=true
+          echo "Canary deployment deleted — stable version still serving 100% traffic"
+
+      - name: Notify Slack — Rollback complete
+        uses: slackapi/slack-github-action@v1.26.0
+        with:
+          payload: |
+            {
+              "text": ":warning: *Auto-rollback complete* — `${{ env.DEPLOY_NAME }}` canary removed. Stable version serving 100% traffic. Deployment SHA: `${{ github.event.workflow_run.head_sha }}`"
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
+
+  # ────────────────────────────────────────────────────────────────
+  # FULL ROLLOUT (100% traffic)
+  # ────────────────────────────────────────────────────────────────
+  promote:
+    name: "Promote to 100% traffic"
+    runs-on: ubuntu-latest
+    needs: canary-prometheus-check
+    if: success()
+
+    steps:
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Update kubeconfig
+        run: aws eks update-kubeconfig --region ${{ env.AWS_REGION }} --name ${{ env.EKS_CLUSTER }}
+
+      - name: Promote canary to stable (rolling update)
+        run: |
+          IMAGE="${{ env.ECR_REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.canary-deploy.outputs.image-tag }}"
+
+          # Update stable deployment image
+          kubectl set image deployment/${{ env.DEPLOY_NAME }} \
+            api=$IMAGE \
+            -n ${{ env.NAMESPACE }}
+
+          kubectl rollout status deployment/${{ env.DEPLOY_NAME }} \
+            -n ${{ env.NAMESPACE }} --timeout=10m
+
+          # Remove canary after stable is up
+          kubectl delete deployment ${{ env.DEPLOY_NAME }}-canary \
+            -n ${{ env.NAMESPACE }} --ignore-not-found=true
+
+      - name: Post-deploy smoke test
+        run: |
+          ENDPOINT=$(kubectl get svc ${{ env.DEPLOY_NAME }} \
+            -n ${{ env.NAMESPACE }} \
+            -o jsonpath='{.status.loadBalancer.ingress[0].hostname}')
+
+          for i in {1..5}; do
+            HTTP_STATUS=$(curl -s -o /dev/null -w "%{http_code}" "https://${ENDPOINT}/health")
+            if [ "$HTTP_STATUS" = "200" ]; then
+              echo "Smoke test PASSED (attempt $i)"
+              break
+            fi
+            echo "Smoke test attempt $i: HTTP $HTTP_STATUS, retrying..."
+            sleep 10
+          done
+
+          if [ "$HTTP_STATUS" != "200" ]; then
+            echo "SMOKE TEST FAILED after 5 attempts"
+            exit 1
+          fi
+
+      - name: Notify Slack — Deploy complete
+        uses: slackapi/slack-github-action@v1.26.0
+        with:
+          payload: |
+            {
+              "text": ":tada: *Deploy complete* — `${{ env.DEPLOY_NAME }}` promoted to 100% traffic. Image: `${{ needs.canary-deploy.outputs.image-tag }}`"
+            }
+        env:
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_WEBHOOK_URL }}
